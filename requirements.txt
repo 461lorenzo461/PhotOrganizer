@@ -1,0 +1,3 @@
+Pillow
+reverse_geocoder
+tqdm

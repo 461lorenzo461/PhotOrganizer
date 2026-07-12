@@ -1,9 +1,13 @@
 {
-    "in_path": "",
-    "out_path": "",
+    "in_path": "absolute/path/to/input/directory",
+    "out_path": "absolute/path/to/output/directory",
     "log_path": "",
     "log_level": "info",
-    "file_types": [".jpg", ".jpeg", ".png", ".gif"],
-    "organization_strategy": "month",
-    "mode": "copy"
+    "file_types": [".jpg", ".jpeg", ".png"],
+    "organization_strategy": "date",
+    "mode": "copy",
+    "summary": {
+        "enabled": true,
+        "file_name": "summary.txt"
+    }
 }
