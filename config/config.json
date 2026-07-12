@@ -1,0 +1,9 @@
+{
+    "in_path": "",
+    "out_path": "",
+    "log_path": "",
+    "log_level": "info",
+    "file_types": [".jpg", ".jpeg", ".png", ".gif"],
+    "organization_strategy": "month",
+    "mode": "copy"
+}
