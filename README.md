@@ -102,8 +102,16 @@ Set `videos.enabled` to `true` to organize videos together with the photos: same
 
 When enabled, each folder that receives photos gets a summary file with the number of photos (and of videos, if any), the date of the first and last photo, and the locations present.
 
+## Running again on the same destination
+
+The destination can already contain the folders of a previous run: new photos are added to them.
+
+- A photo that is already there is skipped instead of being copied again. It counts as already there when its destination folder holds a file with the same name and either the same size and modification time, or the same content.
+- In `move` mode, a skipped photo is left in the input folder.
+- Summaries are rewritten to cover everything in the folder, old and new.
+
 ## Notes
 
-- Name collisions are resolved automatically (`photo.jpg` → `photo_1.jpg`).
+- Name collisions between different photos are resolved automatically (`photo.jpg` → `photo_1.jpg`).
 - The first run with `geo`/`mix` takes a few extra seconds while `reverse_geocoder` loads its offline dataset.
 - If a file collision or interruption occurs in `copy` mode, the originals are always untouched.

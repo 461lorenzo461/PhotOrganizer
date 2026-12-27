@@ -1,4 +1,5 @@
 import argparse
+import filecmp
 import json
 import logging
 import re
@@ -42,6 +43,7 @@ MONTH_NAMES = [
 ]
 
 UNORGANIZED_DIR = 'unorganized'
+MTIME_TOLERANCE = 2  # seconds: FAT file systems only store even seconds
 LOG_LEVELS = {'none': 0, 'info': 1, 'extended': 2}
 VALID_STRATEGIES = ('date', 'geo', 'mix')
 VALID_MODES = ('copy', 'move')
@@ -59,6 +61,8 @@ class Photo:
     location: Optional[str] = None
     dest_dir: Path = field(default=None)
     is_video: bool = False
+    destination: Path = field(default=None)
+    already_there: bool = False
 
 
 class TqdmLoggingHandler(logging.Handler):
@@ -296,6 +300,11 @@ def resolve_locations(photos):
         photo.location = sanitize_folder_name(f"{result['name']} ({result['cc']})")
 
 
+def read_photo(path: Path, is_video: bool) -> Photo:
+    taken_at, gps = extract_video_metadata(path) if is_video else extract_metadata(path)
+    return Photo(path=path, taken_at=taken_at, gps=gps, is_video=is_video)
+
+
 def scan_photos(in_path: Path, out_path: Path, file_types, video_types=()) -> list:
     """First pass: find every photo (and video) and collect its metadata before touching anything."""
     video_extensions = {ext.lower() for ext in video_types}
@@ -307,10 +316,9 @@ def scan_photos(in_path: Path, out_path: Path, file_types, video_types=()) -> li
     ]
     photos = []
     for entry in tqdm(candidates, desc='Scanning files', unit='file'):
-        is_video = entry.suffix.lower() in video_extensions
-        taken_at, gps = extract_video_metadata(entry) if is_video else extract_metadata(entry)
-        photos.append(Photo(path=entry, taken_at=taken_at, gps=gps, is_video=is_video))
-        logger.debug("Scanned %s: date=%s gps=%s", entry.name, taken_at, gps)
+        photo = read_photo(entry, entry.suffix.lower() in video_extensions)
+        photos.append(photo)
+        logger.debug("Scanned %s: date=%s gps=%s", entry.name, photo.taken_at, photo.gps)
     return photos
 
 
@@ -347,36 +355,76 @@ def assign_destination(photo: Photo, out_path: Path, strategy: str):
                 photo.dest_dir = base / photo.location
 
 
-def unique_destination(dest_dir: Path, name: str) -> Path:
-    """Avoid overwriting: photo.jpg -> photo_1.jpg -> photo_2.jpg ..."""
-    candidate = dest_dir / name
+def same_file(source: Path, candidate: Path) -> bool:
+    """True if candidate is already a copy of source: same size and modification time, or same content."""
+    source_stat, candidate_stat = source.stat(), candidate.stat()
+    if source_stat.st_size != candidate_stat.st_size:
+        return False
+    if abs(source_stat.st_mtime - candidate_stat.st_mtime) <= MTIME_TOLERANCE:
+        return True
+    return filecmp.cmp(source, candidate, shallow=False)
+
+
+def find_destination(dest_dir: Path, source: Path) -> Tuple[Path, bool]:
+    """Return (destination, already_there) for a photo.
+
+    Avoid overwriting: photo.jpg -> photo_1.jpg -> photo_2.jpg ... unless one of
+    those is already a copy of the photo, left there by a previous run.
+    """
+    candidate = dest_dir / source.name
     stem, suffix = candidate.stem, candidate.suffix
     counter = 1
     while candidate.exists():
+        if same_file(source, candidate):
+            return candidate, True
         candidate = dest_dir / f"{stem}_{counter}{suffix}"
         counter += 1
-    return candidate
+    return candidate, False
 
 
 def transfer_photos(photos, mode: str):
-    """Second pass: folders already exist, now copy or move every photo."""
+    """Second pass: folders already exist, now copy or move every photo that is not already there."""
     label = 'Copying files' if mode == 'copy' else 'Moving files'
     for photo in tqdm(photos, desc=label, unit='file'):
-        destination = unique_destination(photo.dest_dir, photo.path.name)
+        photo.destination, photo.already_there = find_destination(photo.dest_dir, photo.path)
+        if photo.already_there:
+            logger.debug("%s is already in the destination as %s, skipped.", photo.path, photo.destination)
+            continue
         if mode == 'copy':
-            shutil.copy2(photo.path, destination)
+            shutil.copy2(photo.path, photo.destination)
         else:
-            shutil.move(str(photo.path), str(destination))
-        logger.debug("%s -> %s", photo.path, destination)
+            shutil.move(str(photo.path), str(photo.destination))
+        logger.debug("%s -> %s", photo.path, photo.destination)
+
+
+def scan_existing(photos, file_types, video_types) -> list:
+    """Collect what the destination folders already held before this run, so that summaries cover it too."""
+    video_extensions = {ext.lower() for ext in video_types}
+    extensions = {ext.lower() for ext in file_types} | video_extensions
+    handled = {(p.dest_dir, p.destination.name.lower()) for p in photos}
+    candidates = [
+        entry for folder in sorted({p.dest_dir for p in photos}) for entry in sorted(folder.iterdir())
+        if entry.is_file() and entry.suffix.lower() in extensions
+        and (folder, entry.name.lower()) not in handled
+    ]
+    existing = []
+    for entry in tqdm(candidates, desc='Scanning existing files', unit='file', disable=not candidates):
+        photo = read_photo(entry, entry.suffix.lower() in video_extensions)
+        photo.dest_dir, photo.destination = entry.parent, entry
+        existing.append(photo)
+    resolve_locations(existing)
+    return existing
 
 
 def write_summaries(photos, file_name: str):
     """Write a summary file in every folder that received photos."""
+    # One entry per file in the folder: identical photos share the same destination.
     by_folder = {}
     for photo in photos:
-        by_folder.setdefault(photo.dest_dir, []).append(photo)
+        by_folder.setdefault(photo.dest_dir, {}).setdefault(photo.destination.name.lower(), photo)
 
-    for folder, group in by_folder.items():
+    for folder, files in by_folder.items():
+        group = list(files.values())
         pictures = [p for p in group if not p.is_video]
         dated = sorted((p for p in pictures if p.taken_at), key=lambda p: p.taken_at)
         locations = sorted({p.location for p in group if p.location})
@@ -445,16 +493,18 @@ def main():
     transfer_photos(photos, mode)
 
     if summary_enabled:
-        write_summaries(photos, summary_file_name)
+        existing = scan_existing(photos, file_types, video_types)
+        write_summaries(photos + existing, summary_file_name)
 
-    organized = sum(1 for p in photos if p.dest_dir.name != UNORGANIZED_DIR)
+    transferred = [p for p in photos if not p.already_there]
+    organized = sum(1 for p in transferred if p.dest_dir.name != UNORGANIZED_DIR)
     video_count = sum(1 for p in photos if p.is_video)
     processed = f"{len(photos) - video_count} photos"
     if video_types:
         processed += f" and {video_count} videos"
     logger.info(
-        "Done: %s processed (%d organized, %d unorganized) with strategy '%s' in '%s' mode.",
-        processed, organized, len(photos) - organized, strategy, mode,
+        "Done: %s processed (%d organized, %d unorganized, %d already there) with strategy '%s' in '%s' mode.",
+        processed, organized, len(transferred) - organized, len(photos) - len(transferred), strategy, mode,
     )
 
 
