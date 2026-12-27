@@ -6,6 +6,10 @@
     "file_types": [".jpg", ".jpeg", ".png"],
     "organization_strategy": "date",
     "mode": "copy",
+    "videos": {
+        "enabled": false,
+        "file_types": [".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".wmv"]
+    },
     "summary": {
         "enabled": true,
         "file_name": "summary.txt"

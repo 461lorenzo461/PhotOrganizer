@@ -1,10 +1,12 @@
 import argparse
 import json
 import logging
+import re
 import shutil
+import struct
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -24,6 +26,15 @@ GPS_LATITUDE_REF = 1
 GPS_LATITUDE = 2
 GPS_LONGITUDE_REF = 3
 GPS_LONGITUDE = 4
+
+# Video constants. Metadata is only read from containers made of QuickTime/MP4 atoms.
+DEFAULT_VIDEO_TYPES = ['.mp4', '.mov', '.m4v', '.3gp', '.avi', '.mkv', '.wmv']
+QUICKTIME_TYPES = {'.mp4', '.mov', '.m4v', '.3gp', '.3g2'}
+QUICKTIME_EPOCH = datetime(1904, 1, 1, tzinfo=timezone.utc)
+QUICKTIME_KEY_DATE = 'com.apple.quicktime.creationdate'
+QUICKTIME_KEY_LOCATION = 'com.apple.quicktime.location.ISO6709'
+QUICKTIME_TEXT_LIMIT = 256
+ISO6709_PATTERN = re.compile(r'([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)')
 
 MONTH_NAMES = [
     'January', 'February', 'March', 'April', 'May', 'June',
@@ -47,6 +58,7 @@ class Photo:
     gps: Optional[Tuple[float, float]] = None
     location: Optional[str] = None
     dest_dir: Path = field(default=None)
+    is_video: bool = False
 
 
 class TqdmLoggingHandler(logging.Handler):
@@ -136,6 +148,138 @@ def extract_metadata(path: Path) -> Tuple[Optional[datetime], Optional[Tuple[flo
     return taken_at, gps
 
 
+def _iter_atoms(f, start: int, end: int):
+    """Yield (type, payload_start, payload_end) for each QuickTime/MP4 atom in a byte range."""
+    pos = start
+    while pos + 8 <= end:
+        f.seek(pos)
+        size, kind = struct.unpack('>I4s', f.read(8))
+        header = 8
+        if size == 1:  # 64-bit size stored after the type
+            size = struct.unpack('>Q', f.read(8))[0]
+            header = 16
+        elif size == 0:  # atom runs to the end of its container
+            size = end - pos
+        if size < header:
+            return
+        yield kind, pos + header, min(pos + size, end)
+        pos += size
+
+
+def _find_atom(f, start: int, end: int, wanted: bytes) -> Optional[Tuple[int, int]]:
+    for kind, payload_start, payload_end in _iter_atoms(f, start, end):
+        if kind == wanted:
+            return payload_start, payload_end
+    return None
+
+
+def _read_atom_text(f, start: int, end: int) -> str:
+    f.seek(start)
+    length = max(0, min(end - start, QUICKTIME_TEXT_LIMIT))
+    return f.read(length).decode('utf-8', 'replace').strip('\x00 ')
+
+
+def _read_quicktime_keys(f, start: int, end: int) -> dict:
+    """Return the Apple metadata (key name -> text) stored in a 'meta' atom."""
+    # MP4 prefixes the content of 'meta' with 4 bytes of version/flags, QuickTime does not.
+    f.seek(start + 4)
+    if f.read(4) != b'hdlr':
+        start += 4
+    keys = _find_atom(f, start, end, b'keys')
+    values = _find_atom(f, start, end, b'ilst')
+    if keys is None or values is None:
+        return {}
+
+    # After version/flags and the entry count, each key is laid out like an atom.
+    names = [_read_atom_text(f, a, b) for _, a, b in list(_iter_atoms(f, keys[0] + 8, keys[1]))]
+
+    # Each value is named after the 1-based index of its key and wraps a 'data' atom,
+    # whose text follows 8 bytes of type and locale.
+    tags = {}
+    for kind, value_start, value_end in list(_iter_atoms(f, *values)):
+        index = int.from_bytes(kind, 'big')
+        data = _find_atom(f, value_start, value_end, b'data')
+        if data is not None and 1 <= index <= len(names):
+            tags[names[index - 1]] = _read_atom_text(f, data[0] + 8, data[1])
+    return tags
+
+
+def _parse_quicktime_date(value) -> Optional[datetime]:
+    """Parse '2016-08-18T19:02:26+0200', keeping the local time of the shot as EXIF does."""
+    try:
+        return datetime.strptime(value, '%Y-%m-%dT%H:%M:%S%z').replace(tzinfo=None)
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_mvhd_date(f, start: int) -> Optional[datetime]:
+    """Read the creation time of the movie header: UTC seconds since 1904, 0 if never set."""
+    f.seek(start)
+    version = f.read(1)
+    f.seek(start + 4)
+    if version == b'\x01':
+        seconds = struct.unpack('>Q', f.read(8))[0]
+    else:
+        seconds = struct.unpack('>I', f.read(4))[0]
+    if not seconds:
+        return None
+    return (QUICKTIME_EPOCH + timedelta(seconds=seconds)).astimezone().replace(tzinfo=None)
+
+
+def _parse_iso6709(value) -> Optional[Tuple[float, float]]:
+    """Parse a '+41.0626+014.3345+035.000/' location into (lat, lon)."""
+    match = ISO6709_PATTERN.match(value or '')
+    if not match:
+        return None
+    lat, lon = float(match.group(1)), float(match.group(2))
+    if abs(lat) > 90 or abs(lon) > 180:
+        return None
+    return lat, lon
+
+
+def _read_quicktime_metadata(path: Path) -> Tuple[Optional[datetime], Optional[Tuple[float, float]]]:
+    """Return (taken_at, (lat, lon)) from the 'moov' atom of an MP4/MOV file; either can be None."""
+    with open(path, 'rb') as f:
+        moov = _find_atom(f, 0, f.seek(0, 2), b'moov')
+        if moov is None:
+            return None, None
+        meta = _find_atom(f, *moov, b'meta')
+        udta = _find_atom(f, *moov, b'udta')
+        mvhd = _find_atom(f, *moov, b'mvhd')
+        tags = _read_quicktime_keys(f, *meta) if meta else {}
+
+        def user_data(kind: bytes) -> Optional[str]:
+            # User data text follows 2 bytes of length and 2 of language code.
+            atom = _find_atom(f, *udta, kind) if udta else None
+            return _read_atom_text(f, atom[0] + 4, atom[1]) if atom else None
+
+        taken_at = (
+            _parse_quicktime_date(tags.get(QUICKTIME_KEY_DATE))
+            or _parse_quicktime_date(user_data(b'\xa9day'))
+            or (_read_mvhd_date(f, mvhd[0]) if mvhd else None)
+        )
+        gps = _parse_iso6709(tags.get(QUICKTIME_KEY_LOCATION) or user_data(b'\xa9xyz'))
+    return taken_at, gps
+
+
+def extract_video_metadata(path: Path) -> Tuple[Optional[datetime], Optional[Tuple[float, float]]]:
+    """Return (taken_at, (lat, lon)) for a video; the date falls back to the file's modification time."""
+    taken_at, gps = None, None
+    if path.suffix.lower() in QUICKTIME_TYPES:
+        try:
+            taken_at, gps = _read_quicktime_metadata(path)
+        except Exception as exc:
+            logger.debug("Could not read %s: %s", path, exc)
+
+    if taken_at is None:
+        try:
+            taken_at = datetime.fromtimestamp(path.stat().st_mtime)
+            logger.debug("%s has no date metadata, using its modification time.", path.name)
+        except (OSError, OverflowError, ValueError):
+            pass
+    return taken_at, gps
+
+
 def sanitize_folder_name(name: str) -> str:
     for char in INVALID_FOLDER_CHARS:
         name = name.replace(char, '_')
@@ -152,18 +296,20 @@ def resolve_locations(photos):
         photo.location = sanitize_folder_name(f"{result['name']} ({result['cc']})")
 
 
-def scan_photos(in_path: Path, out_path: Path, file_types) -> list:
-    """First pass: find every photo and collect its metadata before touching anything."""
-    extensions = {ext.lower() for ext in file_types}
+def scan_photos(in_path: Path, out_path: Path, file_types, video_types=()) -> list:
+    """First pass: find every photo (and video) and collect its metadata before touching anything."""
+    video_extensions = {ext.lower() for ext in video_types}
+    extensions = {ext.lower() for ext in file_types} | video_extensions
     candidates = [
         entry for entry in sorted(in_path.rglob('*'))
         if entry.is_file() and entry.suffix.lower() in extensions
         and out_path not in entry.parents and entry.parent != out_path
     ]
     photos = []
-    for entry in tqdm(candidates, desc='Scanning photos', unit='photo'):
-        taken_at, gps = extract_metadata(entry)
-        photos.append(Photo(path=entry, taken_at=taken_at, gps=gps))
+    for entry in tqdm(candidates, desc='Scanning files', unit='file'):
+        is_video = entry.suffix.lower() in video_extensions
+        taken_at, gps = extract_video_metadata(entry) if is_video else extract_metadata(entry)
+        photos.append(Photo(path=entry, taken_at=taken_at, gps=gps, is_video=is_video))
         logger.debug("Scanned %s: date=%s gps=%s", entry.name, taken_at, gps)
     return photos
 
@@ -214,8 +360,8 @@ def unique_destination(dest_dir: Path, name: str) -> Path:
 
 def transfer_photos(photos, mode: str):
     """Second pass: folders already exist, now copy or move every photo."""
-    label = 'Copying photos' if mode == 'copy' else 'Moving photos'
-    for photo in tqdm(photos, desc=label, unit='photo'):
+    label = 'Copying files' if mode == 'copy' else 'Moving files'
+    for photo in tqdm(photos, desc=label, unit='file'):
         destination = unique_destination(photo.dest_dir, photo.path.name)
         if mode == 'copy':
             shutil.copy2(photo.path, destination)
@@ -231,9 +377,12 @@ def write_summaries(photos, file_name: str):
         by_folder.setdefault(photo.dest_dir, []).append(photo)
 
     for folder, group in by_folder.items():
-        dated = sorted((p for p in group if p.taken_at), key=lambda p: p.taken_at)
+        pictures = [p for p in group if not p.is_video]
+        dated = sorted((p for p in pictures if p.taken_at), key=lambda p: p.taken_at)
         locations = sorted({p.location for p in group if p.location})
-        lines = [f"Summary for {folder.name}", f"Photos: {len(group)}"]
+        lines = [f"Summary for {folder.name}", f"Photos: {len(pictures)}"]
+        if len(pictures) < len(group):
+            lines.append(f"Videos: {len(group) - len(pictures)}")
         if dated:
             lines.append(f"First photo: {dated[0].taken_at:%Y-%m-%d %H:%M:%S} ({dated[0].path.name})")
             lines.append(f"Last photo: {dated[-1].taken_at:%Y-%m-%d %H:%M:%S} ({dated[-1].path.name})")
@@ -257,6 +406,8 @@ def main():
     mode = config['mode']
     summary_enabled = config['summary']['enabled']
     summary_file_name = config['summary']['file_name']
+    videos = config.get('videos', {})
+    video_types = videos.get('file_types', DEFAULT_VIDEO_TYPES) if videos.get('enabled') else []
 
     if strategy not in VALID_STRATEGIES:
         print(f"Invalid organization_strategy '{strategy}'. Allowed values: {', '.join(VALID_STRATEGIES)}.")
@@ -276,9 +427,9 @@ def main():
 
     # Pass 1: scan everything first, so the full time range / set of locations
     # is known before any folder is created.
-    photos = scan_photos(in_path, out_path, file_types)
+    photos = scan_photos(in_path, out_path, file_types, video_types)
     if not photos:
-        logger.info("No photos found in %s.", in_path)
+        logger.info("No %s found in %s.", 'photos or videos' if video_types else 'photos', in_path)
         return
 
     if strategy in ('geo', 'mix') or summary_enabled:
@@ -297,9 +448,13 @@ def main():
         write_summaries(photos, summary_file_name)
 
     organized = sum(1 for p in photos if p.dest_dir.name != UNORGANIZED_DIR)
+    video_count = sum(1 for p in photos if p.is_video)
+    processed = f"{len(photos) - video_count} photos"
+    if video_types:
+        processed += f" and {video_count} videos"
     logger.info(
-        "Done: %d photos processed (%d organized, %d unorganized) with strategy '%s' in '%s' mode.",
-        len(photos), organized, len(photos) - organized, strategy, mode,
+        "Done: %s processed (%d organized, %d unorganized) with strategy '%s' in '%s' mode.",
+        processed, organized, len(photos) - organized, strategy, mode,
     )
 
 

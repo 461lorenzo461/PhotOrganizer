@@ -1,6 +1,6 @@
 # PhotOrganizer
 
-A small Python tool that organizes the photos in a folder by date and/or geographical location, using their EXIF metadata.
+A small Python tool that organizes the photos in a folder by date and/or geographical location, using their EXIF metadata. Videos can optionally be organized along with them.
 
 It works in two passes: it first scans **all** photos to learn the time range and the locations involved, then creates the folder structure up front and finally copies (or moves) the photos into it.
 
@@ -40,6 +40,10 @@ Progress bars show the scanning and copying/moving phases.
     "file_types": [".jpg", ".jpeg", ".png", ".gif"],
     "organization_strategy": "date",
     "mode": "copy",
+    "videos": {
+        "enabled": false,
+        "file_types": [".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".wmv"]
+    },
     "summary": {
         "enabled": true,
         "file_name": "summary.txt"
@@ -56,6 +60,7 @@ Progress bars show the scanning and copying/moving phases.
 | `file_types` | list of extensions | Which files are treated as photos. |
 | `organization_strategy` | `date`, `geo`, `mix` | See [Strategies](#strategies). |
 | `mode` | `copy`, `move` | `copy` leaves the originals in place, `move` relocates them. |
+| `videos` | `enabled`, `file_types` | Also organize videos. Optional, off by default. See [Videos](#videos). |
 | `summary` | `enabled`, `file_name` | Write a summary file in every folder that receives photos. |
 
 ## Strategies
@@ -80,6 +85,13 @@ Progress bars show the scanning and copying/moving phases.
 
 Photos missing the required metadata go to `out/unorganized`. In `mix` mode, a photo with a date but no GPS data stays directly in its month folder.
 
+## Videos
+
+Set `videos.enabled` to `true` to organize videos together with the photos: same folders, same strategy, same `mode`. `videos.file_types` lists the extensions treated as videos; if omitted, the list shown above is used.
+
+- **Date** — read from the metadata of MP4/QuickTime files (`.mp4`, `.mov`, `.m4v`, `.3gp`). For any other format, or when that metadata is missing, the file's modification time is used instead, so a video always has a date.
+- **Location** — read from the GPS position that phones store in MP4/QuickTime files. A video without it is treated like a photo without GPS data.
+
 ## Logging
 
 - `none` — console output only, no log file.
@@ -88,7 +100,7 @@ Photos missing the required metadata go to `out/unorganized`. In `mix` mode, a p
 
 ## Summary
 
-When enabled, each folder that receives photos gets a summary file with the number of photos, the date of the first and last photo, and the locations present.
+When enabled, each folder that receives photos gets a summary file with the number of photos (and of videos, if any), the date of the first and last photo, and the locations present.
 
 ## Notes
 
